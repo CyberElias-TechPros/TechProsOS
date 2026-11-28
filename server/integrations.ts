@@ -141,6 +141,10 @@ export async function runScheduledWork(db: Database, config: ServerConfig): Prom
       if (can(ctx, 'maintenance.plan.manage') && d.maintenancePlans.some(p => p.active && Date.parse(p.nextRunAt) <= Date.now())) { applyCommand(d, ctx, { type: 'maintenance.run' }); changed = true; jobs++; }
       const managers = d.memberships.filter(m => m.status === 'active' && ['org_owner', 'org_admin', 'it_manager', 'svc_delivery_manager'].includes(m.role));
       const notify = (title: string, body: string, link: string) => { for (const m of managers) d.notifications.unshift({ id: crypto.randomUUID(), tenantId: id, userId: m.userId, title, body, link, read: false, at: now }); };
+      /** Direct message to one user (requester prompts, assignee nudges) — not a manager broadcast. */
+      const notifyUser = (userId: string, title: string, body: string, link: string) => {
+        if (d.users.some(u => u.id === userId && u.status === 'active')) d.notifications.unshift({ id: crypto.randomUUID(), tenantId: id, userId, title, body, link, read: false, at: now });
+      };
       for (const t of d.tickets.filter(t => !['resolved', 'closed'].includes(t.status))) for (const kind of ['response', 'resolve'] as const) {
         const due = kind === 'response' ? t.responseDueAt : t.resolveDueAt; const done = kind === 'response' ? t.firstResponseAt : t.resolvedAt;
         if (due && !done && Date.parse(due) < Date.now()) await once(`sla:${t.id}:${kind}:${due}`, () => notify(`SLA breached: ${t.number}`, `${kind} target passed. Escalate and document the cause.`, `/app/service-desk/${t.id}`));
@@ -163,9 +167,59 @@ export async function runScheduledWork(db: Database, config: ServerConfig): Prom
             `Payment reminder: ${inv.number}`, `${inv.clientName} is ${late} days past due. Outstanding ${(invoiceBalanceKobo(inv) / 100).toLocaleString('en-NG', { minimumFractionDigits: 2 })} NGN.`, '/app/finance'));
         }
       }
-      // Client agreement renewals, so a provider is not surprised by a lapsed contract.
-      for (const ag of d.agreements.filter(a => a.tenantId === id && a.status === 'active' && Date.parse(a.renewsAt) - Date.now() < 30 * 86400000)) {
-        await once(`agreement-renewal:${ag.id}:${ag.renewsAt}`, () => notify('Client agreement renewing', `${ag.name} renews ${ag.renewsAt.slice(0, 10)}`, '/app/clients'));
+      // ── Resolved-ticket ageing ────────────────────────────────────────────────
+      // Nothing used to move `resolved` → `closed`, so tickets sat in `resolved` forever, the
+      // closed queue stayed at zero and every "closed this week" metric under-reported. Three
+      // nudges, each idempotent, matching the PRD's "resolve → requester confirms → closes":
+      //   1. at 2 days, ask the requester to confirm (this is where CSAT actually gets collected)
+      //   2. at 7 days, prompt again — but only if they have not rated it
+      //   3. at 14 days, close silently so the queue terminates
+      const DAY = 86400000;
+      for (const t of d.tickets.filter(t => t.status === 'resolved' && t.resolvedAt)) {
+        const resolvedMs = Date.parse(t.resolvedAt!);
+        const age = Date.now() - resolvedMs;
+        if (age >= 2 * DAY) {
+          await once(`ticket-confirm:${t.id}:${t.resolvedAt}`, () => {
+            if (t.requesterId) notifyUser(t.requesterId, `Confirm ${t.number} is fixed`, 'Was this resolved to your satisfaction? Confirm closure or reopen it, and rate the support you received.', `/app/service-desk/${t.id}`);
+          });
+        }
+        if (age >= 7 * DAY && !t.csat) {
+          await once(`ticket-csat-prompt:${t.id}`, () => {
+            if (t.requesterId) notifyUser(t.requesterId, `How did we do on ${t.number}?`, 'One click tells us whether this fix held.', `/app/service-desk/${t.id}`);
+          });
+        }
+        if (age >= 14 * DAY) {
+          await once(`ticket-autoclose:${t.id}`, () => {
+            t.status = 'closed'; t.closedAt = now; t.updatedAt = now;
+            d.auditLogs.unshift({ id: crypto.randomUUID(), tenantId: id, actorId: owner.userId, actorName: 'Scheduler', action: 'ticket.auto_closed', entity: 'ticket', entityId: t.id, summary: `${t.number} closed automatically 14 days after resolution`, at: now });
+            if (t.assigneeId) notifyUser(t.assigneeId, `${t.number} auto-closed`, 'No requester response within 14 days of resolution.', `/app/service-desk/${t.id}`);
+          });
+        }
+      }
+
+      // ── Service agreement lifecycle ───────────────────────────────────────────
+      // 'expiring' and 'expired' were declared in the type but nothing ever assigned them, so a
+      // lapsed contract looked identical to a healthy one and the renewal radar never cleared.
+      for (const ag of d.agreements.filter(a => a.tenantId === id)) {
+        const renewsMs = Date.parse(ag.renewsAt);
+        const daysLeft = (renewsMs - Date.now()) / DAY;
+        if (ag.status !== 'expired' && ag.status !== 'terminated' && daysLeft < 0) {
+          ag.status = 'expired'; ag.endedAt = now; ag.endReason = ag.endReason ?? 'Renewal date passed without renewal';
+          d.auditLogs.unshift({ id: crypto.randomUUID(), tenantId: id, actorId: owner.userId, actorName: 'Scheduler', action: 'agreement.expired', entity: 'agreement', entityId: ag.id, summary: `${ag.name} lapsed on ${ag.renewsAt.slice(0, 10)}`, at: now });
+          await once(`agreement-expired:${ag.id}:${ag.renewsAt}`, () => notify('Client agreement has lapsed', `${ag.name} · renew or terminate to keep the record accurate`, '/app/clients'));
+        } else if (ag.status === 'active' && daysLeft <= 30) {
+          ag.status = 'expiring';
+          await once(`agreement-expiring:${ag.id}:${ag.renewsAt}`, () => notify('Client agreement renewing', `${ag.name} renews ${ag.renewsAt.slice(0, 10)}`, '/app/clients'));
+        }
+      }
+
+      // ── Low stock ─────────────────────────────────────────────────────────────
+      // The reorder badge only existed while someone was looking at the page. A consumable that
+      // runs out overnight had no signal until a technician could not do the job.
+      for (const si of d.stockItems.filter(x => x.tenantId === id && x.qty <= x.reorderLevel)) {
+        await once(`stock-low:${si.id}:${si.qty}:${today}`, () => notify(
+          si.qty <= 0 ? 'Out of stock' : 'Stock at reorder level',
+          `${si.name} · ${si.qty} in stock (threshold ${si.reorderLevel}) · ${si.sku}`, '/app/procurement'));
       }
       for (const schedule of d.reportSchedules.filter(s => s.active && Date.parse(s.nextRunAt) <= Date.now())) {
         await once(`report:${schedule.id}:${schedule.nextRunAt}`, async () => { for (const to of schedule.recipients) await enqueueEmail(tx, { tenantId: id, dedupe: `report:${schedule.id}:${schedule.nextRunAt}:${to}`, to, subject: schedule.name, text: `Your scheduled ${schedule.reportId} report is ready. Open the authorised workspace report with the saved schedule parameters:\n${config.appUrl}/app/reports?report=${schedule.reportId}&from=${encodeURIComponent(new Date(Date.now() - 30 * 86400000).toISOString())}&to=${encodeURIComponent(now)}\n\nAccess is checked when the report is opened.` }); });

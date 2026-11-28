@@ -3,6 +3,7 @@ import { useLayoutEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { gsap } from 'gsap';
 import { Icon, type IconName } from '../../components/icons';
+import { useData } from '../../platform/store';
 import { MktNav, MktFooter } from './chrome';
 import { Aurora } from '../../components/bits/Aurora';
 import { BlurText, GradientText, ShinyText } from '../../components/bits/BlurText';
@@ -69,6 +70,10 @@ function HeroCard() {
 }
 
 export default function LandingPage() {
+  // A demo deployment really does open a browsable workspace, so the CTA can say so. A live
+  // deployment has no fictional data, and promising a "live demo" there just leads to a real
+  // password form — so the label has to follow the deployment mode.
+  const demoAvailable = useData(s => s.mode === 'demo');
   const navigate = useNavigate();
   const heroRef = useRef<HTMLElement>(null);
 
@@ -122,7 +127,7 @@ export default function LandingPage() {
                 </ClickSpark>
               </Magnet>
               <Magnet strength={10}>
-                <Link to="/login" className="btn lg hero-ghost">Explore the live demo</Link>
+                <Link to="/login" className="btn lg hero-ghost">{demoAvailable ? 'Explore the live demo' : 'Sign in to your workspace'}</Link>
               </Magnet>
             </div>
             <div className="row hero-trust">

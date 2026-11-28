@@ -61,82 +61,107 @@ const EVERYTHING: Permission[] = [
 
 const BASE: Permission[] = ['itsm.ticket.create', 'itsm.ticket.view.own', 'assets.asset.view', 'docs.content.view', 'tools.use', 'ai.assistant.use'];
 
+/**
+ * Grants are deduplicated once, here, rather than hand-tuned per role.
+ *
+ * `assets.asset.view` arrives twice for several roles (once through BASE, once explicitly) and
+ * `field_technician` listed `docs.content.view` both directly and via BASE. Duplicates are
+ * harmless to `can()` but they make the matrix misleading to read and to audit — the same role
+ * can appear to hold a permission it was never deliberately granted.
+ */
+const grant = (...permissions: Permission[]): Permission[] => [...new Set(permissions)];
+
+/**
+ * Read gate paired with every write permission.
+ *
+ * Every module page is gated on its read permission in both the nav and the route guard, so a
+ * role holding `*.manage`/`*.create` without the matching `*.view` is granted an action it can
+ * never reach: the guard redirects it to the dashboard. `tests/route-access-matrix.test.ts`
+ * enforces this invariant across the matrix.
+ */
+const MAINTENANCE_VIEW: Permission[] = ['maintenance.workorder.view'];
+
 /** Role → granted permissions. Deliberately explicit; the README matrix is the source. */
 export const ROLE_PERMISSIONS: Record<RoleId, Permission[]> = {
   org_owner: EVERYTHING,
   org_admin: EVERYTHING.filter(p => p !== 'finance.budget.manage'),
-  it_manager: [
+  it_manager: grant(
     ...BASE, 'itsm.ticket.view.all', 'itsm.ticket.assign', 'itsm.ticket.update', 'itsm.ticket.close',
     'assets.asset.create', 'assets.asset.update', 'assets.asset.transfer', 'assets.asset.dispose',
-    'maintenance.workorder.manage', 'maintenance.plan.manage',
-    'infrastructure.device.manage', 'infrastructure.alert.manage',
-    'projects.project.manage', 'clients.client.view',
+    ...MAINTENANCE_VIEW, 'maintenance.workorder.manage', 'maintenance.plan.manage',
+    'infrastructure.device.view', 'infrastructure.device.manage', 'infrastructure.alert.manage',
+    'projects.project.view', 'projects.project.manage', 'clients.client.view',
     'procurement.po.view', 'procurement.po.create', 'procurement.po.approve', 'procurement.vendor.manage', 'procurement.stock.manage',
     'finance.invoice.view', 'reports.report.view', 'reports.report.export',
-    'compliance.item.view', 'docs.content.manage', 'admin.users', 'admin.integrations', 'infrastructure.device.view',
-  ],
-  it_technician: [
+    'compliance.item.view', 'docs.content.manage', 'admin.users', 'admin.integrations',
+  ),
+  it_technician: grant(
     ...BASE, 'itsm.ticket.view.team', 'itsm.ticket.update', 'itsm.ticket.close',
     'assets.asset.create', 'assets.asset.update',
-    'maintenance.workorder.manage', 'infrastructure.device.view', 'infrastructure.alert.manage',
+    ...MAINTENANCE_VIEW, 'maintenance.workorder.manage',
+    'infrastructure.device.view', 'infrastructure.alert.manage',
     'projects.project.view', 'procurement.po.view', 'reports.report.view', 'docs.content.manage',
-  ],
-  network_engineer: [
+  ),
+  network_engineer: grant(
     ...BASE, 'itsm.ticket.view.team', 'itsm.ticket.update', 'itsm.ticket.close',
-    'assets.asset.update', 'infrastructure.device.manage', 'infrastructure.alert.manage',
-    'maintenance.workorder.view', 'reports.report.view', 'docs.content.manage', 'projects.project.view',
-  ],
-  security_officer: [
+    'assets.asset.update', 'infrastructure.device.view', 'infrastructure.device.manage', 'infrastructure.alert.manage',
+    ...MAINTENANCE_VIEW, 'reports.report.view', 'docs.content.manage', 'projects.project.view',
+  ),
+  security_officer: grant(
     ...BASE, 'itsm.ticket.view.team', 'assets.asset.view', 'infrastructure.device.view',
     'compliance.item.view', 'compliance.item.manage', 'reports.report.view', 'reports.report.export', 'docs.content.manage', 'admin.audit',
-  ],
-  procurement_officer: [
+  ),
+  procurement_officer: grant(
     ...BASE, 'assets.asset.view', 'procurement.vendor.manage', 'procurement.po.view', 'procurement.po.create',
     'procurement.po.approve', 'procurement.stock.manage', 'reports.report.view',
-  ],
-  finance_officer: [
+  ),
+  finance_officer: grant(
     ...BASE, 'finance.invoice.view', 'finance.invoice.manage', 'finance.expense.manage', 'finance.budget.manage',
     'procurement.po.view', 'reports.report.view', 'reports.report.export',
-  ],
-  dept_manager: [
-    ...BASE, 'itsm.ticket.view.team', 'procurement.po.create', 'procurement.po.approve', 'reports.report.view',
-  ],
+  ),
+  // A department manager raises and approves spend for their cost centre, so they need the
+  // Procurement page that lists the requisitions they act on.
+  dept_manager: grant(
+    ...BASE, 'itsm.ticket.view.team', 'procurement.po.view', 'procurement.po.create', 'procurement.po.approve', 'reports.report.view',
+  ),
   employee: [...BASE],
-  auditor: [
+  auditor: grant(
     'itsm.ticket.view.all', 'assets.asset.view', 'maintenance.workorder.view', 'infrastructure.device.view',
     'projects.project.view', 'procurement.po.view', 'finance.invoice.view', 'docs.content.view',
     'compliance.item.view', 'reports.report.view', 'reports.report.export', 'admin.audit', 'tools.use',
     'itsm.ticket.create', 'itsm.ticket.view.own',
-  ],
+  ),
   // ── Service provider roles (operate across client tenants via delegation) ──
-  svc_delivery_manager: [
+  svc_delivery_manager: grant(
     ...BASE, 'itsm.ticket.view.all', 'itsm.ticket.assign', 'itsm.ticket.update', 'itsm.ticket.close',
     'assets.asset.create', 'assets.asset.update', 'assets.asset.transfer',
-    'maintenance.workorder.manage', 'maintenance.plan.manage', 'infrastructure.device.manage', 'infrastructure.alert.manage',
-    'projects.project.manage', 'clients.client.view', 'clients.client.manage',
+    ...MAINTENANCE_VIEW, 'maintenance.workorder.manage', 'maintenance.plan.manage',
+    'infrastructure.device.view', 'infrastructure.device.manage', 'infrastructure.alert.manage',
+    'projects.project.view', 'projects.project.manage', 'clients.client.view', 'clients.client.manage',
     'procurement.po.view', 'procurement.po.create', 'procurement.po.approve', 'procurement.vendor.manage',
     'finance.invoice.view', 'finance.invoice.manage', 'compliance.item.view', 'compliance.item.manage',
     'reports.report.view', 'reports.report.export', 'docs.content.manage', 'admin.users',
-  ],
-  account_manager: [
+  ),
+  account_manager: grant(
     ...BASE, 'itsm.ticket.view.all', 'clients.client.view', 'clients.client.manage',
     'finance.invoice.view', 'finance.invoice.manage', 'reports.report.view', 'reports.report.export',
     'projects.project.view', 'compliance.item.view',
-  ],
-  support_lead: [
+  ),
+  support_lead: grant(
     ...BASE, 'itsm.ticket.view.all', 'itsm.ticket.assign', 'itsm.ticket.update', 'itsm.ticket.close',
-    'assets.asset.view', 'maintenance.workorder.manage', 'infrastructure.device.view', 'infrastructure.alert.manage',
+    'assets.asset.view', ...MAINTENANCE_VIEW, 'maintenance.workorder.manage',
+    'infrastructure.device.view', 'infrastructure.alert.manage',
     'reports.report.view', 'docs.content.manage', 'clients.client.view',
-  ],
-  field_technician: [
+  ),
+  field_technician: grant(
     ...BASE, 'itsm.ticket.view.team', 'itsm.ticket.update', 'itsm.ticket.close',
-    'assets.asset.view', 'assets.asset.update', 'maintenance.workorder.manage',
+    'assets.asset.view', 'assets.asset.update', ...MAINTENANCE_VIEW, 'maintenance.workorder.manage',
     'infrastructure.device.view', 'infrastructure.alert.manage', 'projects.project.view', 'docs.content.view', 'clients.client.view',
-  ],
-  project_manager: [
-    ...BASE, 'itsm.ticket.view.team', 'projects.project.manage', 'clients.client.view',
+  ),
+  project_manager: grant(
+    ...BASE, 'itsm.ticket.view.team', 'projects.project.view', 'projects.project.manage', 'clients.client.view',
     'procurement.po.view', 'procurement.po.create', 'reports.report.view', 'docs.content.manage',
-  ],
+  ),
 };
 
 export function permissionsForRole(role: RoleId): ReadonlySet<Permission> {

@@ -88,6 +88,27 @@ npm ci
 npm run db:migrate
 ```
 
+## 3a. Run live mode locally (no external database)
+
+`server/dev-live.ts` runs the **same** `handleApi` handler against an embedded PostgreSQL
+(PGlite), so you can exercise registration, verification, sessions, commands and projections
+without provisioning anything. Business data lives in `.local/pglite` (gitignored).
+
+```bash
+npm run dev        # Vite on :5173 (proxies /api -> :8787)
+npm run dev:local  # live API on :8787, embedded PostgreSQL, fresh schema on first run
+```
+
+Queued email is captured in memory instead of being sent. Two dev-only routes expose it:
+
+```bash
+curl -X POST http://localhost:5173/api/__dev/mail   # deliver the outbox
+curl             http://localhost:5173/api/__dev/mail   # read captured mail (verification links)
+```
+
+These routes are served by `dev-live.ts` only — `server/api.ts` never registers `__dev`, so they
+do not exist in a deployed build. For a real database, use `npm run dev:live` with `DATABASE_URL`.
+
 ## 4. Deploy
 Push to the production branch or deploy via Vercel. Security headers and CSP are in `vercel.json`.
 

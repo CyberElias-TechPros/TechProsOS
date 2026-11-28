@@ -133,11 +133,16 @@ export function invoiceNet(i: { items: { qty: number; unitPrice: number }[]; vat
 }
 
 /** Service agreements renewing within N days (provider workspace radar). */
+/** True while an agreement still binds the provider: active or in its renewal window. */
+export function agreementInForce(a: { status: string }): boolean {
+  return a.status === 'active' || a.status === 'expiring';
+}
+
 export function expiringAgreements(data: { agreements: { id: string; tenantId: string; clientTenantId: string; name: string; renewsAt: string; status: string; monthlyFee: number }[] }, tenantId: string, withinDays: number) {
   const now = Date.now();
   const limit = now + withinDays * DAYS;
   return data.agreements
-    .filter(a => a.tenantId === tenantId && a.status !== 'expired')
+    .filter(a => a.tenantId === tenantId && agreementInForce(a))
     .map(a => ({ ...a, daysLeft: Math.round((new Date(a.renewsAt).getTime() - now) / DAYS) }))
     .filter(a => new Date(a.renewsAt).getTime() <= limit)
     .sort((a, b) => a.daysLeft - b.daysLeft);

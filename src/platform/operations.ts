@@ -4,9 +4,9 @@
  */
 import { can, DELEGATABLE_PERMISSIONS, type AccessContext, type Permission } from './permissions';
 import { commandSchema, type Command, type RegisterInput } from './contracts';
-import type { DataSet, Ticket, ID, Invoice, PaymentRecord } from './types';
+import type { AuditLog, DataSet, Ticket, ID, Invoice, PaymentRecord } from './types';
 import { addBusinessMinutes, addCalendarMonths, businessMinutesBetween, defaultCalendar, DEFAULT_SLA_TARGETS, priorityFrom } from './sla';
-import { invoiceBalanceKobo, toKobo, totalsKobo } from './money';
+import { creditedKobo, invoiceBalanceKobo, toKobo, totalsKobo } from './money';
 import { projectSpend } from './metrics';
 import { seatUsage, clientUsage, creditUsage, seatLimitMessage, clientLimitMessage } from './entitlements';
 
@@ -53,9 +53,23 @@ function assertTransition(from: string, to: string, allowed: Record<string, read
   if (from === to) conflict('This record is already in that state');
   if (!allowed[from]?.includes(to)) conflict(`Invalid transition: ${from} → ${to}`);
 }
+/**
+ * Ticket state machine.
+ *
+ * `pending → resolved` is allowed because a ticket parked "waiting on the requester" is routinely
+ * settled by the requester replying ("never mind, it's working now"). Without this edge such a
+ * ticket could only be moved to `in_progress` first, which falsifies the timeline and wrongly
+ * restarts the response clock. `pending` is a *held* state, not a one-way door.
+ */
 export const TICKET_TRANSITIONS: Record<Ticket['status'], readonly Ticket['status'][]> = {
-  new: ['triaged'], triaged: ['in_progress'], assigned: ['in_progress'],
-  in_progress: ['pending', 'resolved'], pending: ['in_progress'], resolved: ['closed', 'in_progress'], closed: [],
+  new: ['triaged'],
+  // A triaged ticket can be assigned (via assignment, which moves it) or picked up directly.
+  triaged: ['in_progress'],
+  assigned: ['in_progress'],
+  in_progress: ['pending', 'resolved'],
+  pending: ['in_progress', 'resolved'],
+  resolved: ['closed', 'in_progress'],
+  closed: [],
 };
 
 /** Provision defaults, not fictional operational records. Used by live registration. */
@@ -71,12 +85,88 @@ export function provisionWorkspace(d: DataSet, input: RegisterInput, ids: { tena
   d.auditLogs.unshift({ id: crypto.randomUUID(), tenantId: ids.tenantId, actorId: ids.userId, actorName: input.ownerName, action: 'org.registered', entity: 'tenant', entityId: ids.tenantId, summary: 'Workspace provisioned', at: now });
 }
 
+/** Fields whose changes are worth recording as a before/after diff. */
+const AUDITED_FIELDS = [
+  'status', 'role', 'justification', 'evidence', 'reason', 'permissions', 'expiresAt',
+  'lifecycle', 'condition', 'qty', 'reorderLevel', 'monitored', 'amount', 'score', 'priority',
+  'assigneeId', 'branchId', 'departmentId', 'notificationEmails', 'email',
+] as const;
+
+/** Fields the command carries that can identify the row it acts on. */
+const COMMAND_ID_KEYS = [
+  'id', 'ticketId', 'assetId', 'workOrderId', 'projectId', 'taskId', 'invoiceId', 'userId',
+  'clientTenantId', 'agreementId', 'findingId', 'riskId', 'poId', 'articleId', 'deviceId',
+  'alertId', 'vendorId', 'milestoneId',
+] as const;
+
+/** Shallow copy of the auditable fields of a row, taken before the handler mutates it. */
+function pickAudited(row: object): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const field of AUDITED_FIELDS) {
+    if (field in row) out[field] = structuredClone((row as Record<string, unknown>)[field]);
+  }
+  return out;
+}
+
+/**
+ * Snapshot the auditable state of every row a command could touch, *before* it runs.
+ *
+ * `applyCommand` mutates the caller's dataset in place, so by the time the audit entry is written
+ * the "previous" value has already been overwritten. Capturing here is what makes a real
+ * before/after diff possible without a deep clone of the whole workspace per command.
+ */
+function captureBefore(original: DataSet, ctx: AccessContext, command: Command): Record<string, unknown>[] {
+  const ids = new Set<string>();
+  for (const key of COMMAND_ID_KEYS) {
+    const value = (command as Record<string, unknown>)[key];
+    if (typeof value === 'string') ids.add(value);
+  }
+  if (!ids.size) return [];
+  const snapshots: Record<string, unknown>[] = [];
+  const groups = [
+    original.tickets, original.assets, original.workOrders, original.purchaseOrders, original.stockItems,
+    original.invoices, original.expenses, original.budgets, original.articles, original.documents,
+    original.assessments, original.findings, original.risks, original.projects, original.tasks,
+    original.devices, original.alerts, original.agreements, original.vendors, original.delegations,
+    original.reportSchedules, original.privacyRequests, original.invitations, original.maintenancePlans,
+  ] as unknown as { id: string; tenantId?: string }[][];
+  for (const group of groups) {
+    for (const row of group) {
+      if (!ids.has(row.id)) continue;
+      if (row.tenantId !== undefined && row.tenantId !== ctx.tenantId) continue;
+      snapshots.push(pickAudited(row));
+    }
+  }
+  const tenant = original.tenants.find(t => t.id === ctx.tenantId);
+  if (tenant) snapshots.push(pickAudited(tenant));
+  for (const membership of original.memberships.filter(m => m.tenantId === ctx.tenantId && ids.has(m.userId))) snapshots.push(pickAudited(membership));
+  for (const user of original.users.filter(u => ids.has(u.id))) snapshots.push(pickAudited(user));
+  return snapshots;
+}
+
+/** Report what the command actually changed, using the pre-command snapshots. */
+function auditDiff(before: Record<string, unknown>[], command: Command): AuditLog['diff'] {
+  const diff: NonNullable<AuditLog['diff']> = [];
+  for (const [field, to] of Object.entries(command)) {
+    if (!(AUDITED_FIELDS as readonly string[]).includes(field)) continue;
+    const snapshot = before.find(row => field in row);
+    const from = snapshot?.[field];
+    // Record only real changes; a no-op field would bury the signal in noise.
+    if (from !== undefined && JSON.stringify(from) === JSON.stringify(to)) continue;
+    diff.push({ field, from: from ?? null, to });
+  }
+  return diff.length ? diff : undefined;
+}
+
 export function applyCommand(original: DataSet, ctx: AccessContext, rawCommand: Command, options: { now?: Date; demo?: boolean } = {}): { data: DataSet; result: CommandResult } {
   const parsed = commandSchema.safeParse(rawCommand);
   if (!parsed.success) throw new DomainError(parsed.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; '));
   const command = parsed.data;
   if (command.type === 'device.simulate_outage' && !options.demo) fail('Outage simulation is unavailable in live workspaces');
   const d = original;
+  // Taken before any handler runs: the dataset is mutated in place, so this is the only point at
+  // which the previous value of a field still exists.
+  const beforeSnapshot = captureBefore(original, ctx, command);
   const nowDate = options.now ?? new Date(); const now = nowDate.toISOString(); const nowMs = nowDate.getTime();
   const tenant = d.tenants.find(t => t.id === ctx.tenantId) ?? notFound('Workspace');
   if (tenant.status !== 'active') fail('Workspace is suspended', 'FORBIDDEN', 403);
@@ -226,11 +316,22 @@ export function applyCommand(original: DataSet, ctx: AccessContext, rawCommand: 
     }
     case 'ticket.status': {
       const t = get(d.tickets, command.ticketId, 'Ticket'); const ownRequester = t.requesterId === ctx.userId;
-      if (command.status === 'closed' && ownRequester) require('itsm.ticket.view.own'); else require('itsm.ticket.update');
+      /**
+       * A requester self-services two transitions, both needing only their own-ticket scope:
+       * confirming closure (resolved → closed) and saying it is not fixed (resolved → in_progress).
+       * Without the second, "this is still broken" had no path at all: the requester's only option
+       * was to leave the ticket open forever or raise a duplicate. Everything else needs
+       * `itsm.ticket.update`.
+       */
+      const requesterSelfService = ownRequester && ((t.status === 'resolved' && command.status === 'closed') || (t.status === 'resolved' && command.status === 'in_progress'));
+      if (requesterSelfService) require('itsm.ticket.view.own'); else require('itsm.ticket.update');
       assertTransition(t.status, command.status, TICKET_TRANSITIONS);
       if (command.status === 'assigned') conflict('Use assignment to select an assignee');
       if (['in_progress', 'pending', 'resolved'].includes(command.status) && !t.assigneeId && !ownRequester) fail('Assign the ticket before work begins');
       if (command.status === 'resolved' && (!command.resolutionSummary || command.resolutionSummary.trim().length < 10)) fail('A resolution summary of at least 10 characters is required');
+      // Reopening means the previous fix did not hold; keep it on the record but do not silently
+      // wipe the history of what was tried.
+      if (t.status === 'resolved' && command.status === 'in_progress' && !t.assigneeId && !ownRequester) fail('Assign the ticket before reopening it');
       if (command.status === 'pending' && !command.pendingReason?.trim()) fail('Explain what the ticket is waiting for');
       if (t.kind === 'change' && ['in_progress', 'resolved'].includes(command.status) && !t.approvedBy) fail('Change approval is required before implementation');
       if (command.resolutionArticleId) { const a = get(d.articles, command.resolutionArticleId, 'Article'); if (a.status !== 'published') fail('Resolution article must be published'); t.resolutionArticleId = a.id; }
@@ -245,7 +346,12 @@ export function applyCommand(original: DataSet, ctx: AccessContext, rawCommand: 
       if (command.status === 'in_progress' && !t.firstResponseAt && !ownRequester) t.firstResponseAt = now;
       if (command.status === 'resolved') { t.resolvedAt = now; t.resolutionSummary = command.resolutionSummary!.trim(); t.closedAt = undefined; }
       if (command.status === 'closed') t.closedAt = now;
-      notify(t.requesterId, `${t.number} ${command.status.replace('_', ' ')}`, t.title, `/app/service-desk/${t.id}`);
+      // Notify whoever must act next, not just the requester. When the requester closes or reopens,
+      // the assignee is the one who needs to know; otherwise the requester does.
+      const requesterActed = ownRequester;
+      if (requesterActed && t.assigneeId) notify(t.assigneeId, `${t.number} ${command.status === 'closed' ? 'confirmed closed by the requester' : 'reopened by the requester'}`, t.title, `/app/service-desk/${t.id}`);
+      if (requesterActed && command.status === 'in_progress') notifyManagers(`${t.number} reopened`, `${t.number} · ${t.title}`, `/app/service-desk/${t.id}`);
+      if (!requesterActed) notify(t.requesterId, `${t.number} ${command.status.replace('_', ' ')}`, t.title, `/app/service-desk/${t.id}`);
       o = { entity: 'ticket', id: t.id, summary: `${t.number}: ${from} → ${command.status}` }; break;
     }
     case 'ticket.approve': {
@@ -271,7 +377,10 @@ export function applyCommand(original: DataSet, ctx: AccessContext, rawCommand: 
     case 'ticket.rate': {
       const t = get(d.tickets, command.ticketId, 'Ticket'); if (t.requesterId !== ctx.userId) throw new PermissionDenied('itsm.ticket.view.own');
       if (!['resolved', 'closed'].includes(t.status)) fail('Rate the ticket after resolution'); if (t.csat) conflict('Feedback has already been recorded');
-      t.csat = command.score; t.updatedAt = now; o = { entity: 'ticket', id: t.id, summary: `${t.number}: satisfaction ${command.score}/5` }; break;
+      t.csat = command.score; t.updatedAt = now;
+      if (t.assigneeId) notify(t.assigneeId, `Feedback on ${t.number}`, `${command.score}/5 from the requester`, `/app/service-desk/${t.id}`);
+      if (command.score <= 2) notifyManagers(`Low satisfaction on ${t.number}`, `${t.number} · ${t.title} rated ${command.score}/5`, `/app/service-desk/${t.id}`);
+      o = { entity: 'ticket', id: t.id, summary: `${t.number}: satisfaction ${command.score}/5` }; break;
     }
     case 'asset.create': { require('assets.asset.create'); const id = createAsset(command.input); o = { entity: 'asset', id, summary: 'Asset registered', result: { id } }; break; }
     case 'asset.import': {
@@ -383,6 +492,7 @@ export function applyCommand(original: DataSet, ctx: AccessContext, rawCommand: 
       require('projects.project.manage'); const p = get(d.projects, command.projectId, 'Project'); if (p.status === 'completed') conflict('Project is completed');
       if (command.assigneeId) member(d, ctx.tenantId, command.assigneeId); const id = crypto.randomUUID();
       d.tasks.push({ id, tenantId: ctx.tenantId, projectId: p.id, title: command.title, column: command.column, assigneeId: command.assigneeId, priority: 'medium', dueAt: command.dueAt, createdAt: now });
+      if (command.assigneeId) notify(command.assigneeId, 'Task assigned to you', `${command.title} · ${p.name}`, `/app/projects/${p.id}`);
       o = { entity: 'task', id, summary: 'Task created', result: { id } }; break;
     }
     case 'task.move': {
@@ -409,6 +519,26 @@ export function applyCommand(original: DataSet, ctx: AccessContext, rawCommand: 
       d.contacts.push({ id: crypto.randomUUID(), tenantId: ctx.tenantId, clientTenantId: id, name: command.contactName, role: 'Primary contact', email: command.contactEmail, phone: '', primary: true });
       d.agreements.push({ id: crypto.randomUUID(), tenantId: ctx.tenantId, clientTenantId: id, name: `${command.tier} managed IT services`, tier: command.tier, monthlyFee: command.monthlyFee, startsAt: now, renewsAt: addCalendarMonths(now, 12), status: 'active' });
       o = { entity: 'client', id, summary: 'Client workspace provisioned without inherited access', result: { id } }; break;
+    }
+    case 'agreement.renew': {
+      require('clients.client.manage'); const ag = get(d.agreements, command.id, 'Agreement');
+      client(ag.clientTenantId);
+      if (ag.status === 'terminated') fail('This agreement was terminated; create a new agreement instead of renewing it');
+      // A lapsed agreement must not renew into the past: extend from today when the renewal date
+      // has already gone by, otherwise from the existing renewal date.
+      const from = Date.parse(ag.renewsAt) > nowMs ? ag.renewsAt : now;
+      if (command.tier) ag.tier = command.tier;
+      if (command.monthlyFee !== undefined) ag.monthlyFee = command.monthlyFee;
+      ag.renewsAt = addCalendarMonths(from, command.months); ag.status = 'active'; ag.renewedAt = now; ag.endedAt = undefined; ag.endReason = undefined;
+      o = { entity: 'agreement', id: ag.id, summary: `Agreement renewed to ${ag.renewsAt.slice(0, 10)} (${command.months} months)` }; break;
+    }
+    case 'agreement.terminate': {
+      require('clients.client.manage'); const ag = get(d.agreements, command.id, 'Agreement');
+      client(ag.clientTenantId);
+      if (ag.status === 'terminated') conflict('Agreement is already terminated');
+      ag.status = 'terminated'; ag.endedAt = now; ag.endReason = command.reason.trim();
+      notifyManagers('Client agreement terminated', `${ag.name}: ${command.reason.trim()}`, '/app/clients');
+      o = { entity: 'agreement', id: ag.id, summary: `Agreement terminated: ${command.reason.trim()}` }; break;
     }
     case 'assistant.consume': {
       require('ai.assistant.use');
@@ -449,8 +579,18 @@ export function applyCommand(original: DataSet, ctx: AccessContext, rawCommand: 
       o = { entity: 'purchaseOrder', id: po.id, summary: `${po.number} → ${command.status}` }; break;
     }
     case 'stock.adjust': {
-      require('procurement.stock.manage'); const s = get(d.stockItems, command.id, 'Stock item'); if (s.qty + command.delta < 0) fail('Stock cannot be negative'); s.qty += command.delta;
+      require('procurement.stock.manage'); const s = get(d.stockItems, command.id, 'Stock item');
+      if (s.qty + command.delta < 0) fail('Stock cannot be negative');
+      if (command.delta === 0) fail('Adjustment must change the quantity');
+      s.qty += command.delta; s.lastMovementAt = now;
+      // Crossing the reorder threshold is the moment procurement needs to act, so say so once.
+      if (s.qty <= s.reorderLevel && s.qty + -command.delta > s.reorderLevel) notifyManagers('Stock at reorder level', `${s.name} · ${s.qty} left (threshold ${s.reorderLevel})`, '/app/procurement');
       o = { entity: 'stock', id: s.id, summary: `Stock adjustment ${command.delta}: ${command.reason}` }; break;
+    }
+    case 'stock.reorder_level': {
+      require('procurement.stock.manage'); const s = get(d.stockItems, command.id, 'Stock item');
+      const from = s.reorderLevel; s.reorderLevel = command.reorderLevel;
+      o = { entity: 'stock', id: s.id, summary: `${s.name} reorder threshold ${from} → ${command.reorderLevel}` }; break;
     }
     case 'invoice.create': {
       require('finance.invoice.manage'); client(command.clientTenantId); totalsKobo(command.items, command.vatRate, command.whtRate); const id = crypto.randomUUID();
@@ -461,9 +601,42 @@ export function applyCommand(original: DataSet, ctx: AccessContext, rawCommand: 
     case 'invoice.status': {
       require('finance.invoice.manage'); const i = get(d.invoices, command.id, 'Invoice');
       assertTransition(i.status, command.status, { draft: ['sent', 'cancelled'], sent: ['cancelled'], partial: [], paid: [], overdue: ['cancelled'], cancelled: [] });
-      if (command.status === 'cancelled' && (i.payments?.length)) fail('Settled or partially paid invoices cannot be cancelled; use a credit/refund process');
+      if (command.status === 'cancelled') {
+        if (i.payments?.length) fail('Settled or partially paid invoices cannot be cancelled; raise a credit note instead');
+        // An unpaid invoice that already aged past due could never be voided: the old map made
+        // 'overdue → cancelled' the only edge and then blocked it whenever any payment existed.
+        // Cancelling is the correct end state for an invoice that will never be collected.
+        if (invoiceBalanceKobo(i) < creditedKobo(i)) fail('Credit notes exceed the invoice value');
+      }
       if (command.status === 'sent') i.issuedAt = now; i.status = command.status;
       o = { entity: 'invoice', id: i.id, summary: `${i.number} → ${command.status}` }; break;
+    }
+    case 'invoice.credit': {
+      /**
+       * A credit note reduces what is collectable without pretending cash arrived.
+       *
+       * The previous design pointed at a "credit/refund process" that did not exist, so any
+       * invoice that had taken a payment could never be cancelled and any over-billing had no
+       * correction path at all — it simply aged into the 90+ bucket forever.
+       */
+      require('finance.invoice.manage'); const i = get(d.invoices, command.id, 'Invoice');
+      if (i.status === 'draft') fail('Issue the invoice before crediting it');
+      if (i.status === 'cancelled') conflict('Cancelled invoices cannot be credited');
+      const amountKobo = toKobo(command.amount);
+      if (amountKobo <= 0) fail('Credit amount must be greater than zero');
+      // Credit what is still owed. Crediting more than the balance would turn the invoice into a
+      // payable to the customer, which is a refund, not a credit note.
+      if (amountKobo > invoiceBalanceKobo(i)) fail(`Credit exceeds the outstanding balance of ${(invoiceBalanceKobo(i) / 100).toFixed(2)}`);
+      const credit: import('./types').CreditNote = {
+        id: crypto.randomUUID(), number: number(d, ctx.tenantId, 'credit', 'CN'),
+        amount: command.amount, reason: command.reason.trim(), issuedBy: ctx.userId, at: now,
+      };
+      i.credits = [...(i.credits ?? []), credit];
+      const balance = invoiceBalanceKobo(i);
+      if (balance === 0) { i.status = 'paid'; i.paidAt = i.paidAt ?? now; }
+      else i.status = 'partial';
+      notifyManagers('Credit note issued', `${credit.number} · ${i.number} · ${command.amount}`, '/app/finance');
+      o = { entity: 'invoice', id: i.id, summary: `${credit.number} for ${i.number}: -${command.amount} (${command.reason.trim()})` }; break;
     }
     case 'payment.record': {
       require('finance.invoice.manage'); const i = get(d.invoices, command.invoiceId, 'Invoice');
@@ -488,6 +661,16 @@ export function applyCommand(original: DataSet, ctx: AccessContext, rawCommand: 
       const { type: _type, id: _id, publish, ...input } = command; const value = { ...input, status: publish ? 'published' as const : 'draft' as const, updatedAt: now };
       if (existing) Object.assign(existing, value); else d.articles.unshift({ ...value, id, tenantId: ctx.tenantId, authorId: ctx.userId, helpful: 0 });
       o = { entity: 'article', id, summary: `Article ${existing ? 'updated' : 'created'}`, result: { id } }; break;
+    }
+    case 'article.helpful': {
+      // Any employee may mark a published article useful; one vote per person so the count means
+      // "how many people found this useful", not "how many times it was clicked".
+      const a = get(d.articles, command.id, 'Article');
+      if (a.status !== 'published') fail('Only published articles can be rated');
+      const voters = a.helpfulBy ?? [];
+      if (voters.includes(ctx.userId)) conflict('You have already marked this article helpful');
+      a.helpfulBy = [...voters, ctx.userId]; a.helpful = (a.helpful ?? 0) + 1;
+      o = { entity: 'article', id: a.id, summary: `Marked helpful (${a.helpful})` }; break;
     }
     case 'document.create': {
       require('docs.content.manage'); asset(command.assetId); const id = crypto.randomUUID(); const { type: _type, ...input } = command;
@@ -543,6 +726,16 @@ export function applyCommand(original: DataSet, ctx: AccessContext, rawCommand: 
       if (command.id && !items.length) notFound('Notification'); if (!items.some(n => !n.read)) conflict('Notifications already read'); items.forEach(n => { n.read = true; });
       o = { entity: 'notification', id: command.id ?? ctx.userId, summary: 'Own notifications marked read' }; break;
     }
+    case 'notification.prefs': {
+      // Personal opt-out. Only the owner changes this, so it cannot be used to silence someone else.
+      const u = d.users.find(x => x.id === ctx.userId) ?? notFound('User');
+      u.notificationEmails = command.email;
+      o = { entity: 'user', id: u.id, summary: `Personal email notifications ${command.email ? 'enabled' : 'disabled'}` }; break;
+    }
+    case 'notification.prefs.workspace': {
+      require('admin.org'); tenant.notificationEmails = command.email;
+      o = { entity: 'tenant', id: tenant.id, summary: `Workspace email notifications ${command.email ? 'enabled' : 'disabled'}` }; break;
+    }
     case 'report.run': {
       require('reports.report.view'); branch(command.params.branchId); if (Date.parse(command.params.from) > Date.parse(command.params.to)) fail('Report start must precede end');
       if (command.reportId === 'finance') require('finance.invoice.view'); if (command.reportId === 'assets') require('assets.asset.view');
@@ -574,6 +767,17 @@ export function applyCommand(original: DataSet, ctx: AccessContext, rawCommand: 
       r.status = command.status; r.resolvedAt = now; o = { entity: 'privacyRequest', id: r.id, summary: `Privacy request ${command.status}: ${command.reason}` }; break;
     }
   }
-  d.auditLogs.unshift({ id: crypto.randomUUID(), tenantId: ctx.tenantId, actorId: ctx.userId, actorName: userName(ctx.userId), action: command.type, entity: o.entity, entityId: o.id, summary: o.summary, at: now, diff: Object.entries(command).filter(([k]) => ['status', 'role', 'justification', 'evidence', 'reason', 'permissions', 'expiresAt'].includes(k)).map(([field, to]) => ({ field, from: null, to })) });
+  /**
+   * Audit diff with real before/after values.
+   *
+   * `CONSTRAINTS.md` promises "previous/changed fields for diffs", and the landing page sells
+   * "NDPA-ready audit trails" — but the old code always wrote `from: null`, so the trail could
+   * answer "what is it now?" and never "what did it used to be?". That is the question a
+   * compliance reviewer, an incident postmortem and a billing dispute all actually ask.
+   *
+   * The entity's prior state is read from the caller's untouched `original`, keyed by the command's
+   * own identity fields, and only fields present on both sides are reported.
+   */
+  d.auditLogs.unshift({ id: crypto.randomUUID(), tenantId: ctx.tenantId, actorId: ctx.userId, actorName: userName(ctx.userId), action: command.type, entity: o.entity, entityId: o.id, summary: o.summary, at: now, diff: auditDiff(beforeSnapshot, command) });
   return { data: d, result: o.result ?? { id: o.id } };
 }

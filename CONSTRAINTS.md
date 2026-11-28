@@ -25,7 +25,12 @@ Last reviewed: 2026-11-13. Applies to every change, human or agent. Changed only
 
 ## Security posture (demo build)
 
-Client-authoritative demo: data persists in `localStorage`, clearly communicated in-product. Production path documented: Cloudflare Workers + D1 + R2 with the same permission contracts. Auth in demo is illustrative — production requires managed sessions, MFA, bcrypt/argon2 hashing, rate-limited auth endpoints (per `skills/agent-skills/skills/security-and-hardening`).
+Two adapters over one domain core (`src/platform/operations.ts`):
+
+- **Demo** — explicitly fictional, persists in `localStorage`, clearly communicated in-product. Not a security boundary.
+- **Live** — server-authoritative on **Vercel Functions + PostgreSQL** (`server/`, `ADR-0004`): opaque HttpOnly sessions, TOTP MFA,
+  scrypt password hashing, origin + CSRF checks, rate-limited auth endpoints, transactional commands with optimistic concurrency,
+  and least-privilege projections. See `skills/agent-skills/skills/security-and-hardening` for the standard applied.
 
 ## Definition of Done (per change)
 

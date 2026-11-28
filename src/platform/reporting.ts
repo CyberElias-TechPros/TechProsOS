@@ -7,6 +7,29 @@ import { visibleTickets } from './metrics';
 import { emptyData } from './operations';
 import { assignableUsers } from './operations';
 
+/**
+ * Membership rows the snapshot must carry for authorisation to survive the round-trip.
+ *
+ * The browser rebuilds its own AccessContext from the projected snapshot (`useSessionInfo` calls
+ * `accessContextFor`), so every input that function reads has to be present:
+ *
+ * - a direct member's own row in this tenant;
+ * - for delegated access, the viewer's row in the **provider** tenant that resolves the grant.
+ *
+ * Previously only `tenantId === ctx.tenantId` rows survived, so a provider user inside a client
+ * workspace lost the provider row, `accessContextFor` returned null, and every client workspace
+ * redirected to /login. Only the viewer's own provider row is included — never the provider's
+ * roster — so least privilege is preserved.
+ */
+function authorizedMemberships(data: DataSet, ctx: AccessContext, tenantId: string, directory: boolean): DataSet['memberships'] {
+  const providerId = data.tenants.find(x => x.id === tenantId)?.providerId;
+  return data.memberships.filter(m => {
+    if (m.tenantId === tenantId) return directory || m.userId === ctx.userId;
+    // The single provider row that lets a delegated viewer rebuild their own context.
+    return ctx.delegated && !!providerId && m.tenantId === providerId && m.userId === ctx.userId;
+  });
+}
+
 export function projectWorkspace(data: DataSet, ctx: AccessContext): DataSet {
   const t = ctx.tenantId;
   const own = <T extends { tenantId: string }>(rows: T[], allowed: boolean) => allowed ? rows.filter(x => x.tenantId === t) : [];
@@ -19,7 +42,7 @@ export function projectWorkspace(data: DataSet, ctx: AccessContext): DataSet {
   const visibleUserIds = new Set([ctx.userId, ...tickets.flatMap(x => [x.requesterId, x.assigneeId].filter(Boolean) as string[])]);
   const users = data.users.filter(u => (directory && memberIds.has(u.id)) || (can(ctx, 'itsm.ticket.assign') && assignableUsers(data, ctx).some(x => x.id === u.id)) || visibleUserIds.has(u.id))
     .map(u => u.id === ctx.userId || admin ? u : { ...u, email: '', phone: '' });
-  const memberships = data.memberships.filter(m => m.tenantId === t && (directory || m.userId === ctx.userId));
+  const memberships = authorizedMemberships(data, ctx, t, directory);
   const allowedTenants = data.tenants.filter(x => x.id === t ||
     data.memberships.some(m => m.userId === ctx.userId && m.tenantId === x.id && m.status === 'active') ||
     (x.providerId && data.delegations.some(g => g.tenantId === x.id && g.userId === ctx.userId && g.providerId === x.providerId && g.status === 'active' && Date.parse(g.expiresAt) > Date.now())) ||

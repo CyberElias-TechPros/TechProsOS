@@ -2,7 +2,7 @@
 import { Fragment, useMemo, useState } from 'react';
 import { useSessionCtx } from '../../platform/session';
 import { useData } from '../../platform/store';
-import { saveArticle, saveDocumentRecord } from '../../platform/actions';
+import { markArticleHelpful, saveArticle, saveDocumentRecord } from '../../platform/actions';
 import { Badge, Empty, Modal, PageHead, Table, Tabs, toast } from '../../components/ui';
 import { Icon } from '../../components/icons';
 import { daysUntil, fmtDate, fmtTimeAgo } from '../../platform/util';
@@ -75,6 +75,13 @@ export default function Docs() {
                 {openArticle === a.id && (
                   <div style={{ borderTop: '1px solid var(--line)', paddingTop: 10 }}>
                     <p style={{ whiteSpace: 'pre-wrap', lineHeight: 1.65 }}>{a.body}</p>
+                    <div className="row between" style={{ marginTop: 10 }}>
+                      <span className="xs muted">{(a.helpfulBy ?? []).includes(ctx.userId) ? 'Thanks — you marked this helpful.' : 'Did this solve your problem?'}</span>
+                      <button className="btn secondary sm" disabled={(a.helpfulBy ?? []).includes(ctx.userId)}
+                        onClick={async () => { try { await markArticleHelpful(ctx, a.id); toast('Thanks for the feedback'); } catch (e) { toast((e as Error).message, 'bad'); } }}>
+                        <Icon name="check" size={14} /> Found helpful
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>

@@ -20,6 +20,7 @@ export const TONE_MAP: Record<string, BadgeTone> = {
   backlog: '', todo: 'medium', requested: 'warn', offline: '', online: 'ok', expired: 'bad',
   paused: 'medium', high: 'high', medium: 'medium', low: 'low', critical: 'critical',
   breach: 'bad', breached: 'bad', met: 'ok', in_risk: 'warn', new: 'accent',
+  expiring: 'warn', terminated: 'bad',
 };
 export const toneOf = (status: string) => TONE_MAP[status] ?? '';
 export const pretty = (s: string) => s.replace(/[_-]/g, ' ').replace(/\b\w/g, c => c.toUpperCase());

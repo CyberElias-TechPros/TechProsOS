@@ -49,6 +49,12 @@ export interface User {
   createdAt: string;
   emailVerified?: boolean;
   mfaEnabled?: boolean;
+  /**
+   * Per-user email delivery preference. Workspace-level `Tenant.notificationEmails` is the
+   * administrator's default and kill-switch; this is the individual's opt-out. Email is sent only
+   * when both allow it. In-product notifications are never suppressed — only delivery channel is.
+   */
+  notificationEmails?: boolean;
 }
 
 export type RoleId =
@@ -290,7 +296,17 @@ export interface ServiceAgreement {
   slaPolicyId?: ID;
   startsAt: string;
   renewsAt: string;
-  status: 'active' | 'expiring' | 'expired';
+  /**
+   * active   → in force and renewing comfortably
+   * expiring → in force, renews within 30 days (scheduler-driven)
+   * expired  → renewal date passed without renewal; renewing is still allowed
+   * terminated → ended early by the provider; a new agreement must be created
+   */
+  status: 'active' | 'expiring' | 'expired' | 'terminated';
+  /** Set when the agreement is renewed or terminated, so the history is not just a status flip. */
+  renewedAt?: string;
+  endedAt?: string;
+  endReason?: string;
 }
 export interface Contact {
   id: ID;
@@ -327,6 +343,8 @@ export interface PurchaseOrder {
 }
 export interface StockItem {
   id: ID; tenantId: ID; name: string; sku: string; category: string; qty: number; reorderLevel: number; unitCost: number; branchId: ID;
+  /** ISO timestamp of the most recent receipt/adjustment, so "stale stock" is visible. */
+  lastMovementAt?: string;
 }
 
 // ── Finance (operational, not full accounting) ────────────────────────────────
@@ -346,6 +364,16 @@ export interface Invoice {
   payments?: PaymentRecord[];
   notes?: string;
   checkoutReference?: string;
+  /**
+   * Credit notes raised against this invoice. A credit reduces the amount actually collectable
+   * without pretending cash arrived. Settlement arithmetic subtracts credits before computing the
+   * balance, so a credited invoice leaves the receivables ageing report exactly once.
+   */
+  credits?: CreditNote[];
+}
+
+export interface CreditNote {
+  id: ID; number: string; amount: number; reason: string; issuedBy: ID; at: string;
 }
 export interface Expense {
   id: ID; tenantId: ID; title: string; category: string; amount: number;
@@ -359,6 +387,8 @@ export interface Budget {
 export interface KnowledgeArticle {
   id: ID; tenantId: ID; title: string; body: string; category: string; tags: string[];
   status: 'draft' | 'published'; authorId: ID; helpful: number; updatedAt: string;
+  /** Users who already voted, so the count is one-per-person rather than one-per-click. */
+  helpfulBy?: ID[];
 }
 export interface DocumentRecord {
   id: ID; tenantId: ID; title: string; kind: 'policy' | 'sop' | 'diagram' | 'manual' | 'report' | 'handover';

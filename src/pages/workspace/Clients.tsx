@@ -7,6 +7,7 @@ import { onboardClient } from '../../platform/actions';
 import { Badge, Empty, Modal, PageHead, StatusBadge, Table, toast } from '../../components/ui';
 import { Icon } from '../../components/icons';
 import { daysUntil, NIGERIAN_CITIES, ngn } from '../../platform/util';
+import { agreementInForce } from '../../platform/metrics';
 
 export default function Clients() {
   const { ctx, tenant, can } = useSessionCtx();
@@ -61,7 +62,7 @@ export default function Clients() {
       ) : (
         <div className="grid-3">
           {clients.map(c => {
-            const agr = agreements.find(a => a.clientTenantId === c.id && a.status !== 'expired');
+            const agr = agreements.find(a => a.clientTenantId === c.id && agreementInForce(a));
             const openTickets = data.tickets.filter(t => t.tenantId === c.id && !['closed', 'resolved'].includes(t.status)).length;
             const anAssets = data.assets.filter(a => a.tenantId === c.id).length;
             return (

@@ -37,9 +37,15 @@ describe('search coverage', () => {
 
   it('omits modules the role has no permission for', () => {
     const d = getData();
-    // it_manager genuinely lacks projects.project.view in the role matrix.
-    const ctx = ctxFor(d, DEMO_USERS.ngozi, DEMO.greenfield);
-    expect(buildSearchIndex(d, ctx).some(r => r.kind === 'Project')).toBe(false);
+    // The finance officer sees finance and procurement, but holds neither projects.project.view
+    // nor any infrastructure/compliance grant, so those modules must not appear in their index.
+    // (A role may also never hold a write permission for a page it cannot open — enforced by
+    // tests/route-access-matrix.test.ts.)
+    const ctx = ctxFor(d, DEMO_USERS.femi, DEMO.greenfield);
+    const kinds = new Set(buildSearchIndex(d, ctx).map(r => r.kind));
+    expect(kinds.has('Invoice')).toBe(true);
+    expect(kinds.has('Project')).toBe(false);
+    expect(kinds.has('Device')).toBe(false);
   });
 
   it('indexes the newest tickets, not the oldest', () => {

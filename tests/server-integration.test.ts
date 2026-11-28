@@ -161,6 +161,70 @@ describe('live API on the PostgreSQL engine', () => {
       const final = await call('/api/auth/mfa', 'POST', { challenge: loginBody.challenge, code: codeAt(step + 2) }); expect(final.status).toBe(200); owner.session = sessionFrom(final);
     } finally { clock.mockRestore(); }
   });
+  it('keeps a delegated provider session usable inside a client workspace', async () => {
+    // Regression: `loadDomain` loaded only the accessed tenant's memberships, so a provider staff
+    // member inside a client workspace had no provider row to resolve their delegation against.
+    // `accessContextFor` returned null, the browser could not rebuild its session, and every client
+    // workspace redirected to /login. End-to-end here: the row must travel with the snapshot.
+    const provider = await registerAndVerify('msp-owner@example.test', 'Delegation Provider');
+    await db.query("UPDATE tenants SET data = data || '{\"type\":\"service_provider\"}'::jsonb WHERE id=$1", [provider.tenantId]);
+    await db.query("UPDATE tenants SET data = data || '{\"plan\":\"msp_growth\"}'::jsonb WHERE id=$1", [provider.tenantId]);
+
+    const onboarded = await command(provider.session, {
+      type: 'client.onboard', name: 'Delegation Clinic', industry: 'Healthcare', city: 'Lagos',
+      contactName: 'Dr Client', contactEmail: 'client@example.test', tier: 'Managed', monthlyFee: 250000,
+    });
+    expect(onboarded.status).toBe(200);
+    const clientTenantId = (await data(onboarded)).result.id as string;
+
+    const invited = await command(provider.session, { type: 'user.invite', name: 'Field Engineer', email: 'field@example.test', role: 'field_technician' });
+    expect(invited.status).toBe(200);
+    await deliverOutbox(db, config);
+    const mail = [...sink].reverse().find(m => m.to === 'field@example.test')!;
+    const token = new URL(mail.text.match(/https:\/\/app\.test\/accept-invitation\?token=[a-f0-9]{64}/)![0]).searchParams.get('token');
+    const accepted = await call('/api/auth/accept-invitation', 'POST', { token, name: 'Field Engineer', password: 'Field-Password-42' });
+    expect(accepted.status).toBe(200);
+    const field = { session: sessionFrom(accepted), ...(await data(accepted)) as { user: { id: string } } };
+
+    const granted = await command(provider.session, {
+      type: 'delegation.grant', clientTenantId, userId: field.user.id,
+      expiresAt: new Date(Date.now() + 30 * 86400000).toISOString(),
+      // A delegated role is still bounded by its own role matrix, so grant ITSM scopes this
+      // technician actually holds: field_technician has itsm.ticket.view.team, not view.all.
+      permissions: ['itsm.ticket.view.team', 'itsm.ticket.update', 'maintenance.workorder.view', 'infrastructure.device.view'],
+    });
+    expect(granted.status).toBe(200);
+
+    expect((await call('/api/auth/switch', 'POST', { tenantId: clientTenantId }, field.session)).status).toBe(200);
+    const snapshot = await workspace(field.session);
+    const data_ = snapshot.data;
+
+    // The provider row is what lets the browser rebuild this session; without it the shell bounces.
+    expect(data_.memberships.some(m => m.userId === field.user.id && m.tenantId === provider.tenantId)).toBe(true);
+    expect(data_.delegations.some(g => g.userId === field.user.id && g.tenantId === clientTenantId)).toBe(true);
+    expect(data_.tenants.find(t => t.id === clientTenantId)?.providerId).toBe(provider.tenantId);
+
+    // Least privilege survives: the provider row is present, the provider's other data is not.
+    expect(data_.memberships.every(m => m.tenantId === clientTenantId || m.userId === field.user.id)).toBe(true);
+
+    // And the delegated session can do delegated work. Creation is deliberately not delegatable
+    // (DELEGATABLE_PERMISSIONS excludes every *.create), so a technician *works* tickets rather
+    // than opening them — seed one in the client workspace and drive it through the state machine.
+    const ticketId = crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+    await db.query('INSERT INTO records(tenant_id,id,kind,data) VALUES($1,$2,$3,$4::jsonb)', [clientTenantId, ticketId, 'tickets', JSON.stringify({
+      id: ticketId, tenantId: clientTenantId, number: 'TKT-9001', kind: 'incident', title: 'Clinic network down',
+      description: 'The clinic reports no connectivity this morning.', category: 'Network & connectivity',
+      requesterId: field.user.id, impact: 'high', urgency: 'high', priority: 'critical', priorityOverridden: false,
+      status: 'new', source: 'portal', createdAt: nowIso, updatedAt: nowIso,
+    })]);
+    const triaged = await command(field.session, { type: 'ticket.status', ticketId, status: 'triaged' });
+    expect(triaged.status).toBe(200);
+    expect((await workspace(field.session)).data.tickets.find(t => t.id === ticketId)?.status).toBe('triaged');
+
+    // Delegation still cannot escalate itself into non-delegatable authority.
+    expect((await command(field.session, { type: 'user.invite', name: 'Sneaky', email: 'sneaky@example.test', role: 'employee' })).status).toBe(403);
+  });
   it('keeps audit append-only and exports only authorised data', async () => {
     await expect(db.query('UPDATE audit_logs SET summary=$1', ['tampered'])).rejects.toThrow();
     const exported = await call('/api/export/workspace', 'GET', undefined, owner.session); expect(exported.status).toBe(200); const text = await exported.text(); expect(text).not.toContain('password_hash'); expect(text).not.toContain('token_hash'); expect(text).not.toContain('deviceToken');

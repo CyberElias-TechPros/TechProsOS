@@ -107,6 +107,13 @@ export async function pauseMaintenancePlan(ctx: AccessContext, id: string, activ
 export async function createMilestone(ctx: AccessContext, projectId: string, title: string, dueAt: string): Promise<void> { await runCommand(ctx, { type: 'milestone.create', projectId, title, dueAt }); }
 export async function updateNotificationSettings(ctx: AccessContext, notificationEmails: boolean): Promise<void> { await runCommand(ctx, { type: 'tenant.update', notificationEmails }); }
 export async function consumeAssistantCredit(ctx: AccessContext): Promise<void> { await runCommand(ctx, { type: 'assistant.consume' }); }
+export async function markArticleHelpful(ctx: AccessContext, id: string): Promise<void> { await runCommand(ctx, { type: 'article.helpful', id }); }
+export async function issueCreditNote(ctx: AccessContext, id: string, amount: number, reason: string): Promise<void> { await runCommand(ctx, { type: 'invoice.credit', id, amount, reason }); }
+export async function setStockReorderLevel(ctx: AccessContext, id: string, reorderLevel: number): Promise<void> { await runCommand(ctx, { type: 'stock.reorder_level', id, reorderLevel }); }
+export async function renewAgreement(ctx: AccessContext, id: string, months: number, opts?: { monthlyFee?: number; tier?: 'Essential' | 'Managed' | 'Premium' }): Promise<void> { await runCommand(ctx, { type: 'agreement.renew', id, months, ...opts }); }
+export async function terminateAgreement(ctx: AccessContext, id: string, reason: string): Promise<void> { await runCommand(ctx, { type: 'agreement.terminate', id, reason }); }
+export async function setNotificationEmails(ctx: AccessContext, email: boolean): Promise<void> { await runCommand(ctx, { type: 'notification.prefs', email }); }
+export async function setWorkspaceNotificationEmails(ctx: AccessContext, email: boolean): Promise<void> { await runCommand(ctx, { type: 'notification.prefs.workspace', email }); }
 
 /**
  * Attachments live outside the command reducer: the bytes go to a blob table, and removal is a

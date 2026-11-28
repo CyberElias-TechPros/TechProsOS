@@ -6,15 +6,17 @@ import { api } from '../../platform/api';
 import { PageHead, toast, Modal } from '../../components/ui';
 import { Icon } from '../../components/icons';
 import { fmtDate } from '../../platform/util';
+import { setNotificationEmails, setWorkspaceNotificationEmails } from '../../platform/actions';
 
 export default function Account() {
-  const { user } = useSessionCtx(); const mode = useData(s => s.mode); const signOut = useSignOut();
+  const { user, ctx, can, tenant } = useSessionCtx(); const mode = useData(s => s.mode); const signOut = useSignOut();
   const liveUser = useLiveAuth(s => s.user);
   const [profile, setProfile] = useState({ name: user.name, phone: user.phone ?? '', title: user.title ?? '' });
   const [pw, setPw] = useState({ currentPassword: '', password: '', code: '' });
   const [mfaSetup, setMfaSetup] = useState<{ secret: string; uri: string } | null>(null); const [mfaCode, setMfaCode] = useState(''); const [recovery, setRecovery] = useState<string[] | null>(null);
   const [sessions, setSessions] = useState<{ id: string; created_at: string; expires_at: string; current: boolean }[]>([]);
   const [busy, setBusy] = useState(false);
+  const [notifyBusy, setNotifyBusy] = useState(false);
   const refreshSessions = async () => { try { setSessions((await api.sessions()).sessions); } catch { /* demo */ } };
   useEffect(() => { if (mode === 'live') void refreshSessions(); }, [mode]);
   if (mode !== 'live') return <div className="stack"><PageHead crumbs={['Workspace', 'Account']} title="Account" sub="Demo accounts are fictional and managed locally." /><div className="card pad-lg muted sm">Sign out and pick another persona from the login page. Live deployments provide verified email, password reset, MFA and session management here.</div></div>;
@@ -54,6 +56,32 @@ export default function Account() {
       <div className="card pad-lg stack">
         <div className="row between"><h3>Active sessions</h3><button className="btn ghost sm" onClick={async () => { try { await api.revokeSessions({ all: true }); toast('Other sessions revoked'); void refreshSessions(); } catch (e) { toast((e as Error).message, 'bad'); } }}>Revoke others</button></div>
         {sessions.map(s => <div key={s.id} className="row between sm"><span>{s.current ? 'This device' : `Session ${s.id}`} · started {fmtDate(s.created_at)}</span>{!s.current && <button className="btn ghost sm" onClick={async () => { await api.revokeSessions({ id: s.id }); void refreshSessions(); }}>Revoke</button>}</div>)}
+      </div>
+      <div className="card pad-lg stack">
+        <div className="row between"><h3>Notifications</h3><span className="xs muted">In-product notifications are always shown</span></div>
+        <p className="xs muted">Email is optional. Turning it off here stops email for you only; your workspace administrator&apos;s setting still governs the default for everyone.</p>
+        <label className="row sm" style={{ gap: 8 }}>
+          <input type="checkbox" checked={user.notificationEmails !== false} disabled={notifyBusy}
+            onChange={async e => {
+              const enabled = e.target.checked; setNotifyBusy(true);
+              try { await setNotificationEmails(ctx, enabled); toast(enabled ? 'Email notifications on' : 'Email notifications off'); }
+              catch (err) { toast((err as Error).message, 'bad'); }
+              finally { setNotifyBusy(false); }
+            }} />
+          <span>Email me about tickets, approvals and assignments</span>
+        </label>
+        {can('admin.org') && (
+          <label className="row sm" style={{ gap: 8 }}>
+            <input type="checkbox" checked={tenant.notificationEmails !== false} disabled={notifyBusy}
+              onChange={async e => {
+                const enabled = e.target.checked; setNotifyBusy(true);
+                try { await setWorkspaceNotificationEmails(ctx, enabled); toast(enabled ? 'Workspace email on' : 'Workspace email paused for everyone'); }
+                catch (err) { toast((err as Error).message, 'bad'); }
+                finally { setNotifyBusy(false); }
+              }} />
+            <span>Workspace default: email notifications to all members (administrator)</span>
+          </label>
+        )}
       </div>
       <div className="card pad-lg stack">
         <h3>Privacy</h3>

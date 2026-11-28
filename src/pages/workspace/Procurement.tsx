@@ -2,7 +2,7 @@
 import { useState } from 'react';
 import { useSessionCtx } from '../../platform/session';
 import { useData } from '../../platform/store';
-import { createPurchaseOrder, createVendor, setPoStatus } from '../../platform/actions';
+import { adjustStock, createPurchaseOrder, createVendor, setPoStatus, setStockReorderLevel } from '../../platform/actions';
 import { tenantUsers } from '../../platform/db';
 import { Badge, Empty, Modal, PageHead, StatusBadge, Table, Tabs, toast } from '../../components/ui';
 import { Icon } from '../../components/icons';
@@ -20,6 +20,7 @@ export default function Procurement() {
   const [tab, setTab] = useState('po');
   const [poModal, setPoModal] = useState(false);
   const [vendorModal, setVendorModal] = useState(false);
+  const [editStock, setEditStock] = useState<string | null>(null);
 
   const vendors = data.vendors.filter(v => v.tenantId === ctx.tenantId);
   const pos = data.purchaseOrders.filter(p => p.tenantId === ctx.tenantId);
@@ -101,7 +102,7 @@ export default function Procurement() {
 
       {tab === 'stock' && (
         stock.length === 0 ? <Empty icon="layers" title="No stock items tracked" /> : (
-          <Table head={['Item', 'SKU', 'Category', 'On hand', 'Reorder at', 'Unit cost', 'State']}>
+          <Table head={['Item', 'SKU', 'Category', 'On hand', 'Reorder at', 'Unit cost', 'State', '']}>
             {stock.map(s => (
               <tr key={s.id}>
                 <td className="b sm">{s.name}</td>
@@ -111,6 +112,7 @@ export default function Procurement() {
                 <td className="num">{s.reorderLevel}</td>
                 <td className="num">{ngn(s.unitCost)}</td>
                 <td>{s.qty <= 0 ? <Badge tone="bad" pulse>Out of stock</Badge> : s.qty <= s.reorderLevel ? <Badge tone="warn">Reorder now</Badge> : <Badge tone="ok">Healthy</Badge>}</td>
+                <td className="no-print">{can('procurement.stock.manage') && <button className="btn sm ghost" onClick={() => setEditStock(s.id)} aria-label={`Adjust ${s.name}`}>Adjust</button>}</td>
               </tr>
             ))}
           </Table>
@@ -119,6 +121,7 @@ export default function Procurement() {
 
       {poModal && <PoModal onClose={() => setPoModal(false)} />}
       {vendorModal && <VendorModal onClose={() => setVendorModal(false)} />}
+      {editStock && <StockModal itemId={editStock} onClose={() => setEditStock(null)} />}
     </div>
   );
 }
@@ -176,6 +179,45 @@ function VendorModal({ onClose }: { onClose: () => void }) {
       </div>
       <button className="btn block" disabled={f.name.trim().length < 3} onClick={submit}>Register vendor</button>
       <p className="hint" style={{ textAlign: 'center', margin: 0 }}>Rating starts at 3/5 and adjusts as you complete orders. Today: {fmtDate(new Date().toISOString())}</p>
+    </Modal>
+  );
+}
+
+function StockModal({ itemId, onClose }: { itemId: string; onClose: () => void }) {
+  const { ctx } = useSessionCtx();
+  const data = useData(s => s.data);
+  const item = data.stockItems.find(s => s.id === itemId);
+  const [f, setF] = useState({ delta: 0, reason: '', reorderLevel: item?.reorderLevel ?? 1 });
+  const [busy, setBusy] = useState(false);
+  if (!item) return null;
+  const projected = item.qty + f.delta;
+  const saveThreshold = async () => {
+    setBusy(true);
+    try { await setStockReorderLevel(ctx, item.id, f.reorderLevel); toast(`Reorder threshold set to ${f.reorderLevel}`); onClose(); }
+    catch (e) { toast((e as Error).message, 'bad'); }
+    finally { setBusy(false); }
+  };
+  const saveAdjustment = async () => {
+    setBusy(true);
+    try { await adjustStock(ctx, item.id, f.delta, f.reason.trim()); toast('Stock adjusted'); onClose(); }
+    catch (e) { toast((e as Error).message, 'bad'); }
+    finally { setBusy(false); }
+  };
+  return (
+    <Modal open onClose={onClose} title={`Stock · ${item.name}`}>
+      <div className="form-grid">
+        <div className="field"><label htmlFor="stk-onhand">On hand</label><input id="stk-onhand" className="input" readOnly value={item.qty} /></div>
+        <div className="field"><label htmlFor="stk-reorder">Reorder at</label><input id="stk-reorder" className="input" type="number" min="0" step="1" value={f.reorderLevel} onChange={e => setF({ ...f, reorderLevel: +e.target.value })} /></div>
+        <div className="field"><label htmlFor="stk-delta">Adjust by (+/−)</label><input id="stk-delta" className="input" type="number" step="1" value={f.delta} onChange={e => setF({ ...f, delta: +e.target.value })} /></div>
+        <div className="field"><label htmlFor="stk-projected">New quantity</label><input id="stk-projected" className="input" readOnly value={projected} /></div>
+        <div className="field" style={{ gridColumn: '1 / -1' }}><label htmlFor="stk-reason">Reason</label><input id="stk-reason" className="input" value={f.reason} onChange={e => setF({ ...f, reason: e.target.value })} placeholder="Goods received, delivery to client, damage write-off…" /></div>
+      </div>
+      <p className="hint">Every movement is audited. Crossing the reorder threshold alerts managers so procurement can restock before running out.</p>
+      {projected < 0 && <p className="xs bad">Stock cannot be negative — {item.qty} on hand.</p>}
+      <div className="row">
+        <button className="btn secondary" disabled={busy || f.reorderLevel < 0 || f.reorderLevel === item.reorderLevel} onClick={saveThreshold}>Save threshold</button>
+        <button className="btn" disabled={busy || f.delta === 0 || projected < 0 || !f.reason.trim()} onClick={saveAdjustment}>Record movement</button>
+      </div>
     </Modal>
   );
 }
