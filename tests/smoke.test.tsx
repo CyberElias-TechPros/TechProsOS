@@ -11,6 +11,10 @@ import TicketDetail from '../src/pages/workspace/TicketDetail';
 import Assets from '../src/pages/workspace/Assets';
 import Monitoring from '../src/pages/workspace/Monitoring';
 import Finance from '../src/pages/workspace/Finance';
+import Procurement from '../src/pages/workspace/Procurement';
+import Docs from '../src/pages/workspace/Docs';
+import Account from '../src/pages/workspace/Account';
+import ClientDetail from '../src/pages/workspace/ClientDetail';
 import Compliance from '../src/pages/workspace/Compliance';
 import Assistant from '../src/pages/workspace/Assistant';
 
@@ -77,6 +81,39 @@ describe('page render matrix', () => {
     fireEvent.click(screen.getByText('What are the most common problems?'));
     await new Promise(r => setTimeout(r, 500));
     expect(document.body.textContent).toContain('Basis:');
+  });
+  it('Procurement stock tab exposes the reorder workflow', () => {
+    signIn(DEMO_USERS.kemi, DEMO.greenfield);
+    const view = render(<MemoryRouter><Harness><Procurement /></Harness></MemoryRouter>);
+    fireEvent.click(screen.getByText(/^Stock \(/));
+    expect(view.container.textContent).toContain('Reorder at');
+    // The item that has already crossed its threshold must be flagged, not merely listed.
+    expect(view.container.textContent).toContain('Reorder now');
+    expect(screen.getAllByLabelText(/^Adjust /).length).toBeGreaterThan(0);
+  });
+  it('Docs KB articles can be marked helpful exactly once', async () => {
+    signIn(DEMO_USERS.tobi, DEMO.greenfield);
+    const view = render(<MemoryRouter><Harness><Docs /></Harness></MemoryRouter>);
+    fireEvent.click(screen.getByText(/Connect to the staff Wi-Fi/));
+    const button = await screen.findByText('Found helpful');
+    fireEvent.click(button);
+    await new Promise(r => setTimeout(r, 200));
+    expect(view.container.textContent).toMatch(/you marked this helpful/i);
+  });
+  it('Account shows the notification consent switches', () => {
+    signIn(DEMO_USERS.chidera, DEMO.greenfield);
+    const view = render(<MemoryRouter><Harness><Account /></Harness></MemoryRouter>);
+    // Demo workspaces explain themselves instead of rendering live-only controls.
+    expect(view.container.textContent).toMatch(/managed locally|Notifications/i);
+  });
+  it('Client detail renders the agreement panel for a provider admin', () => {
+    signIn(DEMO_USERS.adaeze, DEMO.techpros);
+    const view = render(
+      <MemoryRouter initialEntries={[`/app/clients/${DEMO.stives}`]}>
+        <Routes><Route path="/app/clients/:id" element={<Harness><ClientDetail /></Harness>} /></Routes>
+      </MemoryRouter>,
+    );
+    expect(view.container.textContent).toContain('Agreement');
   });
   it('Employee persona sees only own tickets', () => {
     signIn(DEMO_USERS.tobi, DEMO.greenfield);

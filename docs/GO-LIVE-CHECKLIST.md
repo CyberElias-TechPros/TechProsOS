@@ -163,83 +163,19 @@ These are **not** optional for a real Nigerian deployment.
 
 ## 7. Code gaps that keys alone will NOT fix
 
-I found these while auditing. They need implementation, not configuration:
+Re-audited on 2026-11-25 against the code, not from memory. Full detail and the fix for each closed
+item: `docs/PRODUCTION-READINESS.md`.
 
-| # | Gap | Evidence | Impact |
-|---|---|---|---|
-| 1 | **Invoice bank details hardcoded** | `src/pages/workspace/Finance.tsx:172` | Every customer's invoice shows the wrong account. `tenant.bankDetails` exists in the schema but the print sheet ignores it. **Blocker for invoicing.** |
-| 2 | **No Terms / Privacy routes** | no match in `src/App.tsx` | Consent checkbox links to nothing. **Legal blocker.** |
-| 3 | **Setup screen blocks marketing pages** | `src/main.tsx:21` | If config is ever incomplete, the public landing page disappears too. |
-| 4 | **No monitoring agent shipped** | only the ingest endpoint exists | "Monitoring" stays empty until a poller posts telemetry. |
-| 5 | **"Explore the live demo" → `/login`** | `src/pages/marketing/Landing.tsx:111` | In live mode that's a real login form, not a demo. |
-| 6 | **Workspace URL shows `*.app.techpros.com.ng`** | `src/pages/workspace/Admin.tsx:176` | Subdomain tenancy isn't implemented; the app is single-origin. Misleading label. |
-| 7 | **Assistant is deterministic analytics, not an LLM** | `src/platform/ai.ts` header | Works with **no API key**. If you want a real LLM, that's a new key + integration work. |
+| # | Gap | Status |
+|---|---|---|
+| 1 | Invoice bank details | **Fixed** — the print sheet reads `tenant.bankDetails`. Only the *values* are outstanding (Admin → Organisation). |
+| 2 | No Terms / Privacy routes | **Fixed** — `/terms` and `/privacy` are public routes. The legal *text* is still yours to supply. |
+| 3 | Setup screen blocks marketing pages | **Fixed** — `isPublicRoute()` gates the bootstrap spinner only for authenticated paths. |
+| 4 | No monitoring agent shipped | **Open by design** — ingest + device tokens exist; a poller must run on customer networks. |
+| 5 | "Explore the live demo" → `/login` | **Fixed** — the label now follows deployment mode. |
+| 6 | Workspace URL shows a subdomain that does not exist | **Resolved** — the label was removed; the app is single-origin. |
+| 7 | Assistant is deterministic analytics, not an LLM | **Open by design** — works with no API key. A real LLM is new integration work. |
 
-Tell me which of these to fix and I'll do them on this branch.
-
----
-
-## 8. Ordered runbook once you've supplied the above
-
-```bash
-# 1. Provision Postgres, then from a trusted machine with DATABASE_URL set:
-npm ci
-npm run db:migrate            # forward-only, advisory-locked
-
-# 2. Add all env vars in Vercel (Production scope), then redeploy.
-
-# 3. Verify the server is configured:
-curl https://<origin>/api/health     # {"ok":true}
-curl https://<origin>/api/ready      # {"ok":true,"database":"reachable","migrations":1}
-curl https://<origin>/api/config     # setupRequired must be []
-
-# 4. Configure the Paystack webhook + verify the Resend domain.
-
-# 5. Trigger the scheduler once manually:
-curl -X POST https://<origin>/api/cron/run \
-     -H "Authorization: Bearer $CRON_SECRET"
-```
-
-## 9. Acceptance checklist before announcing
-
-- [ ] `/api/config` returns `setupRequired: []` and `features.email: true`, `features.billing: true`
-- [ ] Register → **receive real email** → verify → land in workspace
-- [ ] Invite a second person → they accept from their own inbox
-- [ ] Enable MFA → sign out → sign in with authenticator → recovery code works once
-- [ ] Employee account **cannot** see finance, audit, or another requester's internal notes
-- [ ] Second organisation cannot read or write the first organisation's records
-- [ ] Paystack **test** payment → webhook → invoice becomes `paid` exactly once (replay is a no-op)
-- [ ] Plan checkout → entitlement changes only after server verification
-- [ ] Monitoring agent posts `down` → one incident; repeat → no duplicate; `up` → alert resolves
-- [ ] Cron run creates due maintenance work orders once, not twice
-- [ ] Privacy export downloads; erasure reviewed by a *different* admin
-- [ ] **Restore the database backup into a scratch instance and confirm it boots**
-- [ ] Load the app on a low-end Android over 3G; keyboard-only pass on login + ticket creation
-
----
-
-## 10. Fill-in worksheet
-
-Hand these back (secrets via Vercel/GitHub encrypted config, **never** in chat or git):
-
-```
-Canonical origin (APP_URL) ......... https://____________________
-Postgres provider .................. ____________________
-DATABASE_URL ....................... [set directly in Vercel]
-DATA_ENCRYPTION_KEY ................ [openssl rand -base64 32 → Vercel]
-CRON_SECRET ........................ [openssl rand -hex 32 → Vercel]
-Resend sending domain .............. ____________________
-EMAIL_FROM ......................... ____________________
-RESEND_API_KEY ..................... [set directly in Vercel]
-Paystack mode ...................... test / live
-PAYSTACK_SECRET_KEY ................ [set directly in Vercel]
-Cron frequency chosen .............. daily / external every ___ min
-Company legal name ................. ____________________
-Invoice bank / account name / NUBAN  ____________________
-Support email ...................... ____________________
-Accounts email ..................... ____________________
-Privacy/DPO contact ................ ____________________
-Terms of Service ................... [document or URL]
-Privacy Policy ..................... [document or URL]
-Public holidays .................... [YYYY-MM-DD list]
-```
+Also closed since this checklist was written: credit notes, requester reopen, auto-close, agreement
+expiry/renewal/termination, low-stock alerts, KB feedback, per-user email consent, and real
+before/after audit diffs. See `docs/PRODUCTION-READINESS.md` for the evidence table.

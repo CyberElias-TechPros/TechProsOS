@@ -10,7 +10,7 @@ import { cookie, cookies, csrfCookie, decrypt, hash, newRecoveryCodes, randomTok
 import { audit, enqueueEmail, publicUser, membership, tenantRow } from './repository';
 import type { Tenant, User } from '../src/platform/types';
 
-export type AuthUserRow = { id: string; email: string; name: string; phone: string; title: string; status: 'active' | 'deactivated'; email_verified_at: Date | null; mfa_enabled: boolean; created_at: Date; password_hash: string; mfa_secret: string | null; mfa_last_step: string | number; recovery_codes: string[] };
+export type AuthUserRow = { id: string; email: string; name: string; phone: string; title: string; status: 'active' | 'deactivated'; email_verified_at: Date | null; mfa_enabled: boolean; notification_emails: boolean | null; created_at: Date; password_hash: string; mfa_secret: string | null; mfa_last_step: string | number; recovery_codes: string[] };
 export type SessionRow = { token_hash: string; user_id: string; csrf_hash: string; active_tenant_id: string | null; expires_at: Date; idle_expires_at: Date };
 const error = (message: string, code: string, status: number): never => { throw new DomainError(message, code, status); };
 const DUMMY_HASH = `scrypt$32768$8$3$${'0'.repeat(32)}$${'0'.repeat(128)}`;

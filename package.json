@@ -18,6 +18,7 @@
     "audit:release": "npm audit --omit=dev --audit-level=high",
     "dev:api": "tsx watch server/dev.ts",
     "dev:live": "APP_MODE=live tsx watch server/dev.ts",
+    "dev:local": "APP_URL=http://localhost:5173 tsx server/dev-live.ts",
     "build:api": "node scripts/build-api.mjs"
   },
   "dependencies": {

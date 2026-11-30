@@ -23,7 +23,25 @@ export function invoiceTotals(items: MoneyLine[], vatRate: number, whtRate: numb
   const t = totalsKobo(items, vatRate, whtRate);
   return { subtotal: t.subtotal / 100, vat: t.vat / 100, wht: t.wht / 100, total: t.total / 100, net: t.net / 100 };
 }
-export function invoiceBalanceKobo(invoice: { items: MoneyLine[]; vatRate: number; whtRate: number; payments?: { amount: number; method: string }[] }): number {
+/**
+ * Outstanding amount collectable on an invoice.
+ *
+ * `total` is subtotal + VAT. Cash (and withholding credits, which are a settlement method) reduce
+ * it directly. A **credit note** is not cash: it cancels part of the debt itself, so it is
+ * subtracted separately. Without this, a credited invoice would stay "overdue" forever and the
+ * ageing report would collect a receivable that nobody owes.
+ */
+export function invoiceBalanceKobo(invoice: {
+  items: MoneyLine[]; vatRate: number; whtRate: number;
+  payments?: { amount: number; method: string }[];
+  credits?: { amount: number }[];
+}): number {
   const paid = (invoice.payments ?? []).reduce((n, p) => n + toKobo(p.amount), 0);
-  return Math.max(0, totalsKobo(invoice.items, invoice.vatRate, invoice.whtRate).total - paid);
+  const credited = (invoice.credits ?? []).reduce((n, c) => n + toKobo(c.amount), 0);
+  return Math.max(0, totalsKobo(invoice.items, invoice.vatRate, invoice.whtRate).total - paid - credited);
+}
+
+/** Total credited against an invoice, in kobo. */
+export function creditedKobo(invoice: { credits?: { amount: number }[] }): number {
+  return (invoice.credits ?? []).reduce((n, c) => n + toKobo(c.amount), 0);
 }

@@ -9,11 +9,11 @@ import { DomainError } from '../src/platform/operations';
 
 type TenantRow = { id: string; data: Tenant; revision: string | number };
 type RecordRow = { tenant_id: string; id: string; kind: RecordKind; data: { id: string; tenantId: string } };
-type UserRow = { id: string; email: string; name: string; phone: string; title: string; status: 'active' | 'deactivated'; email_verified_at: Date | null; mfa_enabled: boolean; created_at: Date };
+type UserRow = { id: string; email: string; name: string; phone: string; title: string; status: 'active' | 'deactivated'; email_verified_at: Date | null; mfa_enabled: boolean; notification_emails: boolean | null; created_at: Date };
 type MembershipRow = { tenant_id: string; user_id: string; role: Membership['role']; status: Membership['status']; branch_id: string | null; department_id: string | null };
 type InvitationRow = { id: string; tenant_id: string; email: string; name: string; role: Membership['role']; status: Invitation['status']; expires_at: Date; created_at: Date };
 const iso = (value: Date | string) => new Date(value).toISOString();
-export const publicUser = (r: UserRow): User => ({ id: r.id, email: r.email, name: r.name, phone: r.phone, title: r.title, status: r.status, createdAt: iso(r.created_at), emailVerified: !!r.email_verified_at, mfaEnabled: r.mfa_enabled });
+export const publicUser = (r: UserRow): User => ({ id: r.id, email: r.email, name: r.name, phone: r.phone, title: r.title, status: r.status, createdAt: iso(r.created_at), emailVerified: !!r.email_verified_at, mfaEnabled: r.mfa_enabled, notificationEmails: r.notification_emails ?? undefined });
 export const membership = (r: MembershipRow): Membership => ({ tenantId: r.tenant_id, userId: r.user_id, role: r.role, status: r.status, branchId: r.branch_id ?? undefined, departmentId: r.department_id ?? undefined });
 const invitation = (r: InvitationRow): Invitation => ({ id: r.id, tenantId: r.tenant_id, email: r.email, name: r.name, role: r.role, status: r.status, expiresAt: iso(r.expires_at), createdAt: iso(r.created_at) });
 
@@ -29,7 +29,14 @@ export async function loadDomain(tx: Database, tenantId: string, userId: string,
   // Provider-side grant editing needs the grant envelope, never the client's operational records.
   const grants = await tx.query<RecordRow>("SELECT tenant_id,id,kind,data FROM records WHERE kind='delegations' AND data->>'providerId'=$1::text AND tenant_id <> $1::uuid", [tenantId]);
   for (const r of [...records.rows, ...grants.rows]) (data[r.kind] as unknown as { id: string; tenantId: string }[]).push(r.data);
-  const ms = await tx.query<MembershipRow>('SELECT * FROM memberships WHERE tenant_id=$1', [tenantId]); data.memberships = ms.rows.map(membership);
+  // Delegated access resolves the provider staff member's own membership row to build their
+  // context (`accessContextFor`), so that single row has to travel with the domain. Restrict it to
+  // the viewer and to the tenant that actually owns this client, so no other roster is exposed.
+  const providerId = row.data.providerId;
+  const ms = providerId
+    ? await tx.query<MembershipRow>('SELECT * FROM memberships WHERE tenant_id=$1 OR (tenant_id=$2 AND user_id=$3)', [tenantId, providerId, userId])
+    : await tx.query<MembershipRow>('SELECT * FROM memberships WHERE tenant_id=$1', [tenantId]);
+  data.memberships = ms.rows.map(membership);
   const userIds = new Set([userId, ...ms.rows.map(m => m.user_id), ...data.delegations.map(g => g.userId)]);
   const users = await tx.query<UserRow>('SELECT * FROM users WHERE id = ANY($1::uuid[])', [[...userIds]]); data.users = users.rows.map(publicUser);
   const invitations = await tx.query<InvitationRow>('SELECT * FROM invitations WHERE tenant_id=$1', [tenantId]); data.invitations = invitations.rows.map(invitation);
@@ -37,7 +44,7 @@ export async function loadDomain(tx: Database, tenantId: string, userId: string,
   data.counters = Object.fromEntries(counters.rows.map(c => [`${tenantId}:${c.kind}`, Number(c.value)]));
   if (options.audit) {
     const logs = await tx.query<{ id: string; tenant_id: string; actor_id: string; actor_name: string; action: string; entity: string; entity_id: string; summary: string; diff: AuditLog['diff']; at: Date }>('SELECT * FROM audit_logs WHERE tenant_id=$1 ORDER BY at DESC LIMIT 1000', [tenantId]);
-    data.auditLogs = logs.rows.map(a => ({ id: a.id, tenantId: a.tenant_id, actorId: a.actor_id, actorName: a.actor_name, action: a.action, entity: a.entity, entityId: a.entity_id, summary: a.summary, diff: a.diff, at: iso(a.at) }));
+    data.auditLogs = logs.rows.map(a => ({ id: a.id, tenantId: a.tenant_id, actorId: a.actor_id, actorName: a.actor_name, action: a.action, entity: a.entity, entityId: a.entity_id, summary: a.summary, diff: a.diff ?? undefined, at: iso(a.at) }));
   }
   return { data, revision: Number(row.revision) };
 }
@@ -79,7 +86,10 @@ export async function persistDomain(tx: Database, before: DataSet, after: DataSe
   }
   for (const u of after.users) {
     const old = before.users.find(x => x.id === u.id);
-    if (old && !same(old, u)) await tx.query('UPDATE users SET name=$2,phone=$3,status=$4 WHERE id=$1', [u.id, u.name, u.phone, u.status]);
+    if (!old || same(old, u)) continue;
+    // Preferences live in the users table; `email` and `title` are owned by the account endpoints,
+    // never by a domain command, so they are deliberately absent here.
+    await tx.query('UPDATE users SET name=$2,phone=$3,status=$4,notification_emails=$5 WHERE id=$1', [u.id, u.name, u.phone, u.status, u.notificationEmails ?? null]);
   }
   for (const [key, value] of Object.entries(after.counters)) if (before.counters[key] !== value) {
     const [owner, kind] = key.split(':'); await tx.query('INSERT INTO counters(tenant_id,kind,value) VALUES($1,$2,$3) ON CONFLICT(tenant_id,kind) DO UPDATE SET value=EXCLUDED.value', [owner, kind, value]);
@@ -100,9 +110,20 @@ export async function afterDomainEffects(tx: Database, before: DataSet, after: D
   }
   const oldNotifications = new Set(before.notifications.map(n => n.id));
   const tenant = after.tenants.find(t => t.id === tenantId)!;
-  if (tenant.notificationEmails !== false) for (const n of after.notifications.filter(n => !oldNotifications.has(n.id))) {
-    const u = after.users.find(u => u.id === n.userId && u.emailVerified && u.status === 'active'); if (!u) continue;
-    await enqueueEmail(tx, { tenantId, dedupe: `notification:${n.id}`, to: u.email, subject: n.title, text: `${n.body}\n\n${n.link ? appUrl + n.link : appUrl}\n\nManage email notifications in your account settings.` });
+  /**
+   * Email is delivered only when **both** switches allow it: the workspace administrator's default
+   * (`Tenant.notificationEmails`) and the individual's own choice (`User.notificationEmails`).
+   * In-product notifications are always written — suppressing the channel must never mean the
+   * person misses the event entirely, only that it does not reach their inbox.
+   */
+  const tenantAllows = tenant.notificationEmails !== false;
+  if (tenantAllows) for (const n of after.notifications.filter(n => !oldNotifications.has(n.id))) {
+    const u = after.users.find(x => x.id === n.userId && x.emailVerified && x.status === 'active'); if (!u) continue;
+    if (u.notificationEmails === false) continue;
+    await enqueueEmail(tx, {
+      tenantId, dedupe: `notification:${n.id}`, to: u.email, subject: n.title,
+      text: `${n.body}\n\n${n.link ? appUrl + n.link : appUrl}\n\n—\nYou are receiving this because you are a member of ${tenant.name}.\nTurn email notifications off in Account → Notifications (${appUrl}/app/account).`,
+    });
   }
 }
 export async function snapshot(tx: Database, ctx: AccessContext): Promise<{ data: DataSet; revision: number; serverTime: string }> {

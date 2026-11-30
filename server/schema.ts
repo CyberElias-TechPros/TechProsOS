@@ -120,4 +120,18 @@ CREATE TABLE rate_limits (key text PRIMARY KEY, window_start timestamptz NOT NUL
 `;
 // The membership foreign keys are added after records exists.
 const sql = initial.replace(/  branch_id uuid, department_id uuid, created_at timestamptz NOT NULL DEFAULT now\(\),\n  PRIMARY KEY \(tenant_id,user_id\), FOREIGN KEY \(tenant_id,branch_id\) REFERENCES records\(tenant_id,id\),\n  FOREIGN KEY \(tenant_id,department_id\) REFERENCES records\(tenant_id,id\)\n/, '  branch_id uuid, department_id uuid, created_at timestamptz NOT NULL DEFAULT now(),\n  PRIMARY KEY (tenant_id,user_id)\n') + '\nALTER TABLE memberships ADD FOREIGN KEY (tenant_id,branch_id) REFERENCES records(tenant_id,id); ALTER TABLE memberships ADD FOREIGN KEY (tenant_id,department_id) REFERENCES records(tenant_id,id);';
-export const MIGRATIONS = [{ version: 1, sql }];
+/**
+ * Forward-only migrations. Each entry is applied once, inside an advisory lock, and recorded in
+ * `schema_migrations` (see `migrate()` in db.ts). Never edit a shipped migration — append one.
+ */
+export const MIGRATIONS = [
+  { version: 1, sql },
+  {
+    version: 2,
+    // Per-user email preference. NULL means "inherit the workspace setting", so existing rows keep
+    // their current behaviour and no backfill is needed.
+    sql: `
+ALTER TABLE users ADD COLUMN IF NOT EXISTS notification_emails boolean;
+`,
+  },
+];
